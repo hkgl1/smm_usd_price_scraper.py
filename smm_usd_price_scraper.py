@@ -322,18 +322,30 @@ def parse_lme_curve(quote_date, rows):
     return closing_date, prices
 
 
+class LmeAccessChallenge(Exception):
+    """The exchange served a verification page instead of market data."""
+
+
+def require_lme_price_page(driver):
+    if driver.title.strip().casefold().rstrip(".…") == "just a moment":
+        raise LmeAccessChallenge
+
+
 def fetch_lme_curve(driver, contract, path):
     url = f"https://www.lme.com/metals/{path}#{SUMMARY_TABS[contract]}"
     try:
         driver.get(url)
+        require_lme_price_page(driver)
         summary = {"Summary": "Summary", "Trading+summary": "Trading summary",
                    "Trading+day+summary": "Trading day summary"}[SUMMARY_TABS[contract]]
         tabs = driver.find_elements(By.XPATH, f"//*[@role='tab' and normalize-space()='{summary}']")
         if tabs and tabs[0].get_attribute("aria-selected") != "true":
             driver.execute_script("arguments[0].click()", tabs[0])
-        quote_date, rows = WebDriverWait(driver, 25).until(
-            lambda browser: browser.execute_script(READ_TABLE, f"{contract} Closing Prices")
-        )
+        def read_table(browser):
+            require_lme_price_page(browser)
+            return browser.execute_script(READ_TABLE, f"{contract} Closing Prices")
+
+        quote_date, rows = WebDriverWait(driver, 25).until(read_table)
         return parse_lme_curve(quote_date, rows)
     except (WebDriverException, ValueError) as error:
         try:
@@ -454,9 +466,20 @@ def read_cme_bulletin(text, as_of):
     }, trade_date)
 
 
+def download_cme(url, timeout):
+    args = ["curl", "-fsSL", "--compressed", "--max-time", str(timeout)]
+    try:
+        return check_output([*args, url])
+    except CalledProcessError as error:
+        if error.returncode != 92:
+            raise
+        print("CME HTTP/2 stream failed; retrying over HTTP/1.1.")
+        return check_output([*args, "--http1.1", url])
+
+
 def fetch_cme_bulletin(as_of):
     try:
-        pdf = check_output(["curl", "-fsSL", "--compressed", "--max-time", "15", CME_BULLETIN])
+        pdf = download_cme(CME_BULLETIN, timeout=15)
         text = run(["pdftotext", "-layout", "-", "-"], input=pdf, capture_output=True,
                    timeout=10, check=True).stdout.decode("utf-8", errors="replace")
         return read_cme_bulletin(text, as_of)
@@ -479,11 +502,7 @@ def fetch_cme_cobalt_front_month(as_of=None):
             return bulletin
         params = urlencode({"tradeDate": trade_date.strftime("%m/%d/%Y"), "pageSize": 50})
         try:
-            body = check_output(
-                ["curl", "-fsSL", "--compressed", "--max-time", "10",
-                 f"{SETTLEMENTS_URL}?{params}"],
-                encoding="utf-8",
-            )
+            body = download_cme(f"{SETTLEMENTS_URL}?{params}", timeout=10)
             result = front_month_settlement(json.loads(body), trade_date)
             if result:
                 print(f"CME COB source: settlement feed ({result[2]})")
@@ -512,7 +531,8 @@ def main(exchanges_only=False):
     time_str = sg_now.strftime("%H:%M")
     all_data = {"Date": date_str, "Time (SGT)": time_str}
     smm_successes = 0
-    curves = {}
+    curves = dict.fromkeys(LME_CONTRACTS, (None, {}))
+    lme_challenged = False
 
     with webdriver.Chrome(options=options) as driver:
         driver.set_page_load_timeout(30)
@@ -527,14 +547,20 @@ def main(exchanges_only=False):
             all_data[f"{name} Range"] = spread
 
         for name, (path, _) in LME_CONTRACTS.items():
-            curves[name] = fetch_lme_curve(driver, name, path)
+            try:
+                curves[name] = fetch_lme_curve(driver, name, path)
+            except LmeAccessChallenge:
+                lme_challenged = True
+                print(f"LME presented a verification challenge on {name}. "
+                      "Skipping remaining LME requests in this run.")
+                break
 
     lme_successes = 0
     for name, (path, tenor) in LME_CONTRACTS.items():
         curve_date, curve = curves[name]
         close = curve.get(tenor)
         quote_date = curve_date
-        if close is None:
+        if close is None and not lme_challenged:
             close, quote_date = fetch_lme_headline(name, path, tenor)
         lme_successes += close is not None or bool(curve)
         all_data[f"{name} {tenor} Close (USD/t)"] = close
