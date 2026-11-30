@@ -5,7 +5,8 @@ import json
 from math import isfinite
 from pathlib import Path
 import re
-from subprocess import CalledProcessError, check_output
+from subprocess import CalledProcessError, TimeoutExpired, check_output, run
+import sys
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -285,7 +286,7 @@ for (const table of document.querySelectorAll('table[aria-describedby]')) {
     const title = header?.querySelector('.data-set-table__title')?.textContent.trim();
     if (title?.toLowerCase() !== wanted) continue;
     const panel = table.closest('[id^="dataset-tab-"]');
-    const date = panel?.innerText.match(/Data valid for\s+(\d{1,2} [A-Za-z]{3} \d{4})/i)?.[1];
+    const date = panel?.textContent.match(/Data valid for\s+(\d{1,2} [A-Za-z]{3} \d{4})/i)?.[1];
     const rows = Array.from(table.tBodies[0]?.rows ?? []).map(row => [
         row.querySelector('[data-table-column-header="Contract"]')?.textContent.trim(),
         row.querySelector('[data-table-column-header="Price"]')?.textContent.trim(),
@@ -325,12 +326,22 @@ def fetch_lme_curve(driver, contract, path):
     url = f"https://www.lme.com/metals/{path}#{SUMMARY_TABS[contract]}"
     try:
         driver.get(url)
-        quote_date, rows = WebDriverWait(driver, 20).until(
+        summary = {"Summary": "Summary", "Trading+summary": "Trading summary",
+                   "Trading+day+summary": "Trading day summary"}[SUMMARY_TABS[contract]]
+        tabs = driver.find_elements(By.XPATH, f"//*[@role='tab' and normalize-space()='{summary}']")
+        if tabs and tabs[0].get_attribute("aria-selected") != "true":
+            driver.execute_script("arguments[0].click()", tabs[0])
+        quote_date, rows = WebDriverWait(driver, 25).until(
             lambda browser: browser.execute_script(READ_TABLE, f"{contract} Closing Prices")
         )
         return parse_lme_curve(quote_date, rows)
     except (WebDriverException, ValueError) as error:
-        print(f"Could not read the {contract} closing curve: {type(error).__name__}")
+        try:
+            title = driver.title
+        except WebDriverException:
+            title = "unavailable"
+        print(f"Could not read the {contract} closing curve: "
+              f"{type(error).__name__}; page title={title!r}")
         return None, {}
 
 
@@ -364,7 +375,7 @@ def fetch_lme_headline(contract, path, tenor):
 
     try:
         body = check_output(
-            ["curl", "-fsSL", "--compressed", "--max-time", "20",
+            ["curl", "-fsSL", "--compressed", "--retry", "1", "--max-time", "15",
              f"https://www.lme.com/metals/{path}"],
             encoding="utf-8",
         )
@@ -378,10 +389,13 @@ def fetch_lme_headline(contract, path, tenor):
             raise ValueError("Wrong tenor or missing LME headline date")
         return close, datetime.strptime(date.group(), "%d/%m/%Y").date().isoformat()
     except (OSError, CalledProcessError, ValueError) as error:
-        print(f"Could not read the {contract} headline: {type(error).__name__}")
+        print(f"Could not read the {contract} headline: {error}")
         return None, None
 
 
+CME_BULLETIN = (
+    "https://www.cmegroup.com/daily_bulletin/current/Section62_Metals_Futures_Products.pdf"
+)
 SETTLEMENTS_URL = "https://www.cmegroup.com/CmeWS/mvc/Settlements/Futures/Settlements/8971/FUT"
 
 
@@ -412,14 +426,57 @@ def front_month_settlement(data, trade_date):
     return settlement, month.strftime("%Y-%m"), trade_date.isoformat()
 
 
+def read_cme_bulletin(text, as_of):
+    stamp = re.search(r"(?m)^PG62 BULLETIN[^\n]+\b(\w{3}, \w{3} \d{1,2}, \d{4})\s+PG62", text)
+    section = re.search(r"(?ms)^COB FUT\s+COBALT METAL \(FASTMARKETS\) FUT[^\n]*\n(.*?)^TOTAL COB FUT", text)
+    if not stamp or not section:
+        return None
+
+    trade_date = datetime.strptime(stamp[1], "%a, %b %d, %Y").date()
+    if not timedelta(0) <= as_of - trade_date <= timedelta(days=7):
+        return None
+
+    # In the layout-preserving bulletin the first four fields are contract,
+    # Globex open, high/low and settlement. Match only rows in the COB block.
+    header = next(line for line in text.splitlines() if "SETT. PRICE" in line)
+    start = header.index("SETT. PRICE") - 4
+    stop = header.index("GLOBEX", header.index("SETT. PRICE"))
+    rows = []
+    for line in section[1].splitlines():
+        month = re.match(r"^([A-Z]{3})(\d{2})\s", line)
+        price = re.match(r"\s*(\d+\.\d+)(?=\s|[+-]|$)", line[start:stop])
+        if month and price:
+            rows.append({"month": f"{month[1]} {month[2]}", "settle": price[1]})
+    return front_month_settlement({
+        "dsHeader": "Cobalt Metal (Fastmarkets) Futures",
+        "tradeDate": trade_date.strftime("%m/%d/%Y"),
+        "settlements": rows,
+    }, trade_date)
+
+
+def fetch_cme_bulletin(as_of):
+    try:
+        pdf = check_output(["curl", "-fsSL", "--compressed", "--max-time", "15", CME_BULLETIN])
+        text = run(["pdftotext", "-layout", "-", "-"], input=pdf, capture_output=True,
+                   timeout=10, check=True).stdout.decode("utf-8", errors="replace")
+        return read_cme_bulletin(text, as_of)
+    except (CalledProcessError, OSError, TimeoutExpired, ValueError, StopIteration) as error:
+        print(f"Could not read the CME Metals Daily Bulletin: {error}")
+        return None
+
+
 def fetch_cme_cobalt_front_month(as_of=None):
     if as_of is None:
         as_of = datetime.now(ZoneInfo("America/Chicago")).date()
 
+    bulletin = None
     for days_back in range(8):
         trade_date = as_of - timedelta(days=days_back)
         if trade_date.weekday() >= 5:
             continue
+        if bulletin and trade_date.isoformat() < bulletin[2]:
+            print(f"CME COB source: Metals Daily Bulletin ({bulletin[2]})")
+            return bulletin
         params = urlencode({"tradeDate": trade_date.strftime("%m/%d/%Y"), "pageSize": 50})
         try:
             body = check_output(
@@ -428,17 +485,22 @@ def fetch_cme_cobalt_front_month(as_of=None):
                 encoding="utf-8",
             )
             result = front_month_settlement(json.loads(body), trade_date)
+            if result:
+                print(f"CME COB source: settlement feed ({result[2]})")
+                return result
         except (CalledProcessError, OSError, KeyError, TypeError, ValueError) as error:
             print(f"Could not read CME cobalt settlements for {trade_date}: {error}")
-            return None, None, None
-        if result:
-            return result
+        if bulletin is None:
+            bulletin = fetch_cme_bulletin(as_of) or ()
 
+    if bulletin:
+        print(f"CME COB source: Metals Daily Bulletin ({bulletin[2]})")
+        return bulletin
     print("CME returned no cobalt front-month settlement in the last eight calendar days.")
     return None, None, None
 
 
-def main():
+def main(exchanges_only=False):
     chromedriver_autoinstaller.install()
     options = Options()
     options.add_argument("--headless")
@@ -454,7 +516,7 @@ def main():
 
     with webdriver.Chrome(options=options) as driver:
         driver.set_page_load_timeout(30)
-        for name, url in products.items():
+        for name, url in ({} if exchanges_only else products).items():
             low, high, average, spread = extract_price_info(driver, url)
             smm_successes += average is not None
             if spread is not None and name not in BENCHMARK_PATHS:
@@ -487,6 +549,13 @@ def main():
     all_data["CME COB Front Month Contract Month"] = cme_month
     all_data["CME COB Settlement Trade Date"] = cme_date
 
+    for name, (quote_date, curve) in curves.items():
+        print(f"{name}: {len(curve)} curve rows, curve date={quote_date or 'unavailable'}")
+    if exchanges_only:
+        if not all(curve for _, curve in curves.values()) or cme_close is None:
+            raise SystemExit("Exchange check incomplete. See source messages above.")
+        return
+
     if not (smm_successes or lme_successes or cme_close is not None):
         raise RuntimeError("No SMM, LME or CME quotes were available. CSV was not updated.")
 
@@ -504,5 +573,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(exchanges_only="--exchanges-only" in sys.argv[1:])
 
